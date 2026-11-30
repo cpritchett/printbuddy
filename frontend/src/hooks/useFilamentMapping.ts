@@ -42,6 +42,9 @@ export function buildLoadedFilaments(
 
   // Add filaments from all AMS units (regular and HT)
   printerStatus?.ams?.forEach((amsUnit) => {
+    // Rinkhals ACE slots are visible for monitoring, but print-start mapping
+    // is not supported yet. Do not offer them as selectable dispatch targets.
+    if (amsUnit.module_type === 'rinkhals_ace') return;
     const isHt = amsUnit.tray.length === 1; // AMS-HT has single tray
     amsUnit.tray.forEach((tray) => {
       if (tray.tray_type) {

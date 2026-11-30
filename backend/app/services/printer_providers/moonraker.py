@@ -1221,6 +1221,16 @@ class MoonrakerPrinterClient:
         except Exception:  # noqa: BLE001 - the QIDI Box is optional; keep core Moonraker status healthy
             return {}
 
+    def _query_rinkhals_ace_status(self, available: list[str]) -> dict[str, Any]:
+        # Rinkhals exposes these virtual objects through query, but some
+        # versions omit them from /printer/objects/list.
+        if "ota_filament_hub" not in available and not {"mmu", "mmu_machine"}.issubset(available):
+            return {}
+        try:
+            return self._query_objects(["mmu", "mmu_machine"])
+        except Exception:  # noqa: BLE001 - optional ACE telemetry must not break core status polling
+            return {}
+
     def _available_snapmaker_u1_objects(self, available: list[str] | None = None) -> list[str]:
         """Return Snapmaker U1 specific objects plus discovered extruders/sensors.
 
@@ -1859,6 +1869,50 @@ class MoonrakerPrinterClient:
             "is_tool_change": box_extras.get("is_tool_change"),
         }
 
+    def _apply_rinkhals_ace(self, status: dict[str, Any]) -> None:
+        """Display one Rinkhals ACE unit from its Happy Hare-compatible status."""
+        mmu = status.get("mmu")
+        machine = status.get("mmu_machine")
+        if not isinstance(mmu, dict) or not isinstance(machine, dict):
+            return
+        unit = machine.get("unit_0")
+        if not isinstance(unit, dict) or unit.get("vendor") != "Anycubic":
+            return
+        if mmu.get("enabled") is not True or _safe_int(machine.get("num_units")) != 1:
+            return
+        if _safe_int(mmu.get("num_gates")) != 4 or _safe_int(unit.get("num_gates")) != 4:
+            return
+        states = mmu.get("gate_status")
+        materials = mmu.get("gate_material")
+        colors = mmu.get("gate_color")
+        if not all(isinstance(values, list) and len(values) == 4 for values in (states, materials, colors)):
+            return
+        active_gate = _safe_int(mmu.get("gate"))
+        trays = []
+        for gate, value in enumerate(states):
+            occupancy = _safe_int(value)
+            if occupancy is None or occupancy < 0:
+                return
+            present = occupancy > 0
+            rgb = str(colors[gate] or "").strip().removeprefix("#")
+            valid_color = re.fullmatch(r"[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", rgb)
+            trays.append(
+                {
+                    "id": gate,
+                    "tray_type": (str(materials[gate] or "").strip() or "Unknown") if present else "",
+                    "tray_color": f"#{rgb[:6]}" if present and valid_color else None,
+                    "remain": -1,
+                    "active": present and active_gate == gate,
+                    "state": 11 if present else 9,
+                }
+            )
+        self.state.raw_data["ams"] = [
+            {"id": 0, "name": str(unit.get("name") or "ACE 1"), "module_type": "rinkhals_ace", "tray": trays}
+        ]
+        self.state.tray_now = (
+            active_gate if active_gate is not None and 0 <= active_gate < 4 and trays[active_gate]["active"] else 255
+        )
+
     # ------------------------------------------------------------------
     # QIDI Box control. Commands and pitfalls as documented by the Valve Oil
     # project's QIDI Box observations (firmware 01.01.06-01.01.07):
@@ -2472,6 +2526,9 @@ class MoonrakerPrinterClient:
         qidi_box_status = self._query_qidi_box_status(available_objects)
         if qidi_box_status:
             status.update(qidi_box_status)
+        ace_status = self._query_rinkhals_ace_status(available_objects)
+        if ace_status:
+            status.update(ace_status)
         snapmaker_u1_status = self._query_snapmaker_u1_status(available_objects)
         if snapmaker_u1_status:
             status.update(snapmaker_u1_status)
@@ -2495,6 +2552,7 @@ class MoonrakerPrinterClient:
         self.state.raw_data = status
         self._apply_creality_cfs_box(status)
         self._apply_qidi_box(status)
+        self._apply_rinkhals_ace(status)
 
         print_stats = status.get("print_stats", {}) if isinstance(status, dict) else {}
         virtual_sdcard = status.get("virtual_sdcard", {}) if isinstance(status, dict) else {}
@@ -2713,6 +2771,16 @@ class MoonrakerPrinterClient:
     def start_print(self, filename: str, plate_id: int = 1, **kwargs: Any) -> bool:  # noqa: ARG002
         normalized = self._normalize_gcodes_path(filename)
         self.last_error = None
+        ace_units = self.state.raw_data.get("ams") or []
+        has_ace = any(isinstance(unit, dict) and unit.get("module_type") == "rinkhals_ace" for unit in ace_units)
+        requested_mapping = kwargs.get("ams_mapping")
+        if (
+            has_ace
+            and isinstance(requested_mapping, list)
+            and any(tray is not None and 0 <= tray < 254 for tray in map(_safe_int, requested_mapping))
+        ):
+            self.last_error = "Printbuddy cannot apply an ACE slot mapping for this print."
+            return False
         if self.is_k2_openhost_cfs() and not self._apply_openhost_print_map(normalized, kwargs.get("ams_mapping")):
             return False
         if self.is_qidi_box() and not self._apply_qidi_box_print_map(kwargs.get("ams_mapping")):

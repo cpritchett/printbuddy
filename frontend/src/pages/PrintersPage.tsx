@@ -4692,6 +4692,7 @@ function PrinterCard({
               const renderRegularAmsUnit = (ams: AMSUnit) => {
                         const isK2CfsLikeUnit = (isCrealityK2Moonraker && ams.tray.length === 4) || ams.module_type === 'cfs' || ams.module_type === 'k2oh_cfs';
                         const isSnapmakerU1Unit = ams.module_type === 'snapmaker_u1';
+                        const isRinkhalsAceUnit = ams.module_type === 'rinkhals_ace';
                         const mappedExtruderId = amsExtruderMap[String(ams.id)];
                         const normalizedId = ams.id >= 128 ? ams.id - 128 : ams.id;
                         const extruderId = mappedExtruderId !== undefined ? mappedExtruderId : normalizedId;
@@ -4707,7 +4708,7 @@ function PrinterCard({
                             {/* Header: Label + Stats (no icon) */}
                             <div className="flex items-center justify-between mb-2">
                               <div className="flex items-center gap-1.5">
-                                {isSnapmakerU1Unit ? (
+                                {isSnapmakerU1Unit || isRinkhalsAceUnit ? (
                                   <span className="text-[10px] text-white font-medium cursor-default select-none">
                                     {amsDisplayLabel}
                                   </span>
@@ -4845,16 +4846,20 @@ function PrinterCard({
                                 const isOpenHostCfsUnit = ams.module_type === 'k2oh_cfs';
                                 // QIDI Box: load/unload through its own commands, no Bambu RFID/slot config.
                                 const isQidiBoxUnit = ams.module_type === 'qidi_box';
-                                const isSlotAssignmentOnlyUnit = isCfsUnit || isSnapmakerU1Unit || isQidiBoxUnit;
+                                const isSlotAssignmentOnlyUnit = isCfsUnit || isSnapmakerU1Unit || isQidiBoxUnit || isRinkhalsAceUnit;
                                 const snapmakerLoadState = isSnapmakerU1Unit ? snapmakerU1LoadState(tray) : null;
                                 const hasFillLevel = tray?.tray_type && tray.remain >= 0;
-                                const isEmpty = !tray?.tray_type;
+                                const isEmpty = isRinkhalsAceUnit
+                                  ? tray?.state === 9
+                                  : !tray?.tray_type;
                                 const emptyKind = getEmptySlotKind(tray);
                                 // Check if this is the currently loaded tray
                                 // Global tray ID = ams.id * 4 + slot index (for standard AMS;
                                 // the H3C's AMS 3H is 28 + slot)
                                 const globalTrayId = getGlobalTrayId(ams.id, slotIdx, false);
-                                const isActive = isSnapmakerU1Unit ? tray?.active === true : effectiveTrayNow === globalTrayId;
+                                const isActive = isSnapmakerU1Unit || isRinkhalsAceUnit
+                                  ? tray?.active === true
+                                  : effectiveTrayNow === globalTrayId;
                                 // Get cloud preset info if available
                                 const cloudInfo = tray?.tray_info_idx ? filamentInfo?.[tray.tray_info_idx] : null;
                                 // Get saved slot preset mapping (for user-configured slots)
@@ -4989,7 +4994,7 @@ function PrinterCard({
                                       </div>
                                     )}
                                     {/* Menu button - appears on hover, hidden when printer busy */}
-                                    {status?.state !== 'RUNNING' && (
+                                    {status?.state !== 'RUNNING' && !isRinkhalsAceUnit && (
                                       <button
                                         onClick={(e) => {
                                           e.stopPropagation();
@@ -5064,7 +5069,7 @@ function PrinterCard({
                                         </button>
                                       </div>
                                     )}
-                                    {status?.state !== 'RUNNING' && isSlotAssignmentOnlyUnit && amsSlotMenu?.amsId === ams.id && amsSlotMenu?.slotId === slotIdx && (
+                                    {status?.state !== 'RUNNING' && isSlotAssignmentOnlyUnit && !isRinkhalsAceUnit && amsSlotMenu?.amsId === ams.id && amsSlotMenu?.slotId === slotIdx && (
                                       <div className="absolute top-full left-0 mt-1 z-50 bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-lg shadow-xl py-1 min-w-[120px]">
                                         {supportsSpoolAssignment && (
                                           <button
@@ -5133,7 +5138,9 @@ function PrinterCard({
                                       </div>
                                     )}
                                     {/* Hover card wraps only the visual content */}
-                                    {filamentData ? (
+                                    {isRinkhalsAceUnit ? (
+                                      slotVisual
+                                    ) : filamentData ? (
                                       <FilamentHoverCard
                                         data={filamentData}
                                         spoolman={{

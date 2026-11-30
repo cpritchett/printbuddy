@@ -21,6 +21,25 @@ function createPrinterStatus(ams: PrinterStatus['ams'], vt_tray: PrinterStatus['
 }
 
 describe('buildLoadedFilaments', () => {
+  it('excludes read-only Rinkhals ACE slots from print-start mapping', () => {
+    const status = createPrinterStatus([
+      {
+        id: 0,
+        module_type: 'rinkhals_ace',
+        tray: [{ id: 0, tray_type: 'PETG', tray_color: 'FFFFFFFF', state: 10 }],
+      },
+      {
+        id: 1,
+        module_type: 'qidi_box',
+        tray: [{ id: 0, tray_type: 'PLA', tray_color: '000000', state: 10 }],
+      },
+    ]);
+
+    expect(buildLoadedFilaments(status)).toMatchObject([
+      { type: 'PLA', amsId: 1, trayId: 0 },
+    ]);
+  });
+
   it('returns empty array for undefined status', () => {
     const result = buildLoadedFilaments(undefined);
     expect(result).toEqual([]);
