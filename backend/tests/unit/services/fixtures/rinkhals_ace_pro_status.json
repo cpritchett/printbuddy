@@ -1,0 +1,41 @@
+{
+  "mmu": {
+    "enabled": true,
+    "num_gates": 4,
+    "gate": -1,
+    "tool": -1,
+    "gate_status": [
+      1,
+      0,
+      1,
+      1
+    ],
+    "gate_color": [
+      "FFFFFFFF",
+      "ACB1BAFF",
+      "F40031FF",
+      "9E9E9EFF"
+    ],
+    "gate_material": [
+      "PETG",
+      "PLA",
+      "PETG",
+      "PLA"
+    ],
+    "ttg_map": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "mmu_machine": {
+    "num_units": 1,
+    "unit_0": {
+      "name": "ACE 1",
+      "vendor": "Anycubic",
+      "first_gate": 0,
+      "num_gates": 4
+    }
+  }
+}
