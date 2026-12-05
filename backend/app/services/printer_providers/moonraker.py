@@ -859,6 +859,8 @@ class MoonrakerPrinterClient:
         # poll makes. httpx.Client is safe to share between threads.
         self._http: httpx.Client | None = None
         self._http_lock = threading.Lock()
+        # Keep each ACE map write, readback, and print start together.
+        self._print_start_lock = threading.Lock()
         self._objects_cache: list[str] | None = None
         self._objects_cache_at = 0.0
         # Snapmaker U1 SpoolLink exposes Spoolman IDs on print_task_config but
@@ -1913,6 +1915,95 @@ class MoonrakerPrinterClient:
             active_gate if active_gate is not None and 0 <= active_gate < 4 and trays[active_gate]["active"] else 255
         )
 
+    def _apply_rinkhals_ace_print_map(self, requested_mapping: Any) -> bool:
+        """Apply a selected tool-to-gate map before Rinkhals snapshots it at print start."""
+        if requested_mapping is None or requested_mapping == []:
+            return True
+        if not isinstance(requested_mapping, list) or len(requested_mapping) > 4:
+            self.last_error = "Select at most four ACE slots, one for each slicer tool."
+            return False
+
+        selected = {}
+        for tool, raw_gate in enumerate(requested_mapping):
+            if raw_gate in (None, -1, 254, 255):
+                continue
+            if type(raw_gate) is not int or not 0 <= raw_gate < 4:
+                self.last_error = f"ACE slot {raw_gate} selected for T{tool} is invalid."
+                return False
+            selected[tool] = raw_gate
+        if not selected:
+            return True
+        if any(raw_gate in (254, 255) for raw_gate in requested_mapping):
+            self.last_error = "An ACE print cannot combine ACE slots with an external spool."
+            return False
+
+        try:
+            status = self._query_objects(["mmu", "mmu_machine", "print_stats"])
+            mmu = status.get("mmu")
+            machine = status.get("mmu_machine")
+            unit = machine.get("unit_0") if isinstance(machine, dict) else None
+            if (
+                not isinstance(mmu, dict)
+                or not isinstance(unit, dict)
+                or mmu.get("enabled") is not True
+                or unit.get("vendor") != "Anycubic"
+                or machine.get("num_units") != 1
+                or mmu.get("num_gates") != 4
+                or unit.get("num_gates") != 4
+            ):
+                self.last_error = "A single connected Rinkhals ACE Pro is required for slot mapping."
+                return False
+            if (status.get("print_stats") or {}).get("state") not in ("standby", "complete", "cancelled"):
+                self.last_error = "Wait until the printer is idle before changing the ACE slot map."
+                return False
+            current_map = mmu.get("ttg_map")
+            occupancy = mmu.get("gate_status")
+            if (
+                not isinstance(current_map, list)
+                or len(current_map) != 4
+                or not all(type(gate) is int and 0 <= gate < 4 for gate in current_map)
+                or not isinstance(occupancy, list)
+                or len(occupancy) != 4
+            ):
+                self.last_error = "The ACE map or gate occupancy is unavailable."
+                return False
+            for tool, gate in selected.items():
+                if type(occupancy[gate]) is not int or occupancy[gate] <= 0:
+                    self.last_error = f"ACE slot {gate + 1} selected for T{tool} is empty or unknown."
+                    return False
+            target = [selected.get(tool, gate) for tool, gate in enumerate(current_map)]
+            if target != current_map:
+                # Rinkhals MMU_TTG_MAP accepts a complete comma-separated map.
+                # It sends no error for an ignored update, so readback is mandatory.
+                self._post("printer/gcode/script", {"script": "MMU_TTG_MAP MAP=" + ",".join(map(str, target))})
+            readback = self._query_objects(["mmu", "mmu_machine", "print_stats"])
+            updated = readback.get("mmu") if isinstance(readback, dict) else None
+            topology = readback.get("mmu_machine") if isinstance(readback, dict) else None
+            readback_unit = topology.get("unit_0") if isinstance(topology, dict) else None
+            gates = updated.get("gate_status") if isinstance(updated, dict) else None
+            if (
+                not isinstance(updated, dict)
+                or updated.get("enabled") is not True
+                or updated.get("num_gates") != 4
+                or not isinstance(topology, dict)
+                or topology.get("num_units") != 1
+                or not isinstance(readback_unit, dict)
+                or readback_unit.get("vendor") != "Anycubic"
+                or readback_unit.get("num_gates") != 4
+                or updated.get("ttg_map") != target
+                or not isinstance(gates, list)
+                or len(gates) != 4
+                or any(type(gates[gate]) is not int or gates[gate] <= 0 for gate in selected.values())
+                or (readback.get("print_stats") or {}).get("state") not in ("standby", "complete", "cancelled")
+            ):
+                self.last_error = "The ACE slot map or gate occupancy changed before print start."
+                return False
+            return True
+        except Exception:
+            logger.exception("Could not verify the Rinkhals ACE slot mapping")
+            self.last_error = "The ACE slot map could not be verified before print start."
+            return False
+
     # ------------------------------------------------------------------
     # QIDI Box control. Commands and pitfalls as documented by the Valve Oil
     # project's QIDI Box observations (firmware 01.01.06-01.01.07):
@@ -2769,17 +2860,20 @@ class MoonrakerPrinterClient:
         return self.send_gcode("SAVE_CONFIG")
 
     def start_print(self, filename: str, plate_id: int = 1, **kwargs: Any) -> bool:  # noqa: ARG002
+        with self._print_start_lock:
+            return self._start_print_unlocked(filename, plate_id=plate_id, **kwargs)
+
+    def _start_print_unlocked(self, filename: str, plate_id: int = 1, **kwargs: Any) -> bool:  # noqa: ARG002
         normalized = self._normalize_gcodes_path(filename)
         self.last_error = None
         ace_units = self.state.raw_data.get("ams") or []
         has_ace = any(isinstance(unit, dict) and unit.get("module_type") == "rinkhals_ace" for unit in ace_units)
         requested_mapping = kwargs.get("ams_mapping")
-        if (
-            has_ace
-            and isinstance(requested_mapping, list)
-            and any(tray is not None and 0 <= tray < 254 for tray in map(_safe_int, requested_mapping))
-        ):
-            self.last_error = "Printbuddy cannot apply an ACE slot mapping for this print."
+        if not has_ace and "kobra s1" in self.printer_model.lower() and isinstance(requested_mapping, list):
+            if any(type(slot) is int and 0 <= slot < 4 for slot in requested_mapping):
+                self.last_error = "A connected Rinkhals ACE Pro is required for slot mapping."
+                return False
+        if has_ace and not self._apply_rinkhals_ace_print_map(requested_mapping):
             return False
         if self.is_k2_openhost_cfs() and not self._apply_openhost_print_map(normalized, kwargs.get("ams_mapping")):
             return False

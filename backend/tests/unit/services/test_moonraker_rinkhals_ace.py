@@ -84,14 +84,128 @@ def test_unknown_occupancy_does_not_claim_empty_or_loaded(monkeypatch):
     assert "ams" not in client.state.raw_data
 
 
-def test_requested_ace_slot_mapping_is_refused_before_print_start(monkeypatch):
+def test_requested_ace_map_is_read_back_before_direct_start(monkeypatch):
+    client, _ = _client(monkeypatch)
+    live = copy.deepcopy(ACE_STATUS)
+    posted = []
+    monkeypatch.setattr(client, "_query_objects", lambda names: copy.deepcopy({**live, "print_stats": {"state": "standby"}}))
+
+    def post(path, payload):
+        posted.append((path, payload))
+        if path == "printer/gcode/script":
+            live["mmu"]["ttg_map"] = [2, 1, 0, 3]
+
+    monkeypatch.setattr(client, "_post", post)
+    assert client.start_print("known-good.gcode", ams_mapping=[2, -1, 0]) is True
+    assert posted == [
+        ("printer/gcode/script", {"script": "MMU_TTG_MAP MAP=2,1,0,3"}),
+        ("printer/print/start", {"filename": "known-good.gcode"}),
+    ]
+
+
+def test_ace_queued_map_rechecks_occupancy_at_dispatch(monkeypatch):
+    client, _ = _client(monkeypatch)
+    live = copy.deepcopy(ACE_STATUS)
+    live["mmu"]["gate_status"][2] = 0
+    posted = []
+    monkeypatch.setattr(client, "_query_objects", lambda names: copy.deepcopy({**live, "print_stats": {"state": "standby"}}))
+    monkeypatch.setattr(client, "_post", lambda *args: posted.append(args))
+    assert client.start_print("queued.gcode", ams_mapping=[2, -1, 0]) is False
+    assert client.last_error == "ACE slot 3 selected for T0 is empty or unknown."
+    assert posted == []
+
+
+def test_ace_map_readback_mismatch_stops_start(monkeypatch):
     client, _ = _client(monkeypatch)
     posted = []
+    monkeypatch.setattr(client, "_query_objects", lambda names: {**copy.deepcopy(ACE_STATUS), "print_stats": {"state": "standby"}})
     monkeypatch.setattr(client, "_post", lambda *args: posted.append(args))
-
     assert client.start_print("known-good.gcode", ams_mapping=[2, -1, 0]) is False
-    assert client.last_error == "Printbuddy cannot apply an ACE slot mapping for this print."
+    assert client.last_error == "The ACE slot map or gate occupancy changed before print start."
+    assert posted == [("printer/gcode/script", {"script": "MMU_TTG_MAP MAP=2,1,0,3"})]
+
+
+def test_ace_gate_emptied_after_map_write_stops_start(monkeypatch):
+    client, _ = _client(monkeypatch)
+    live = copy.deepcopy(ACE_STATUS)
+    posted = []
+    monkeypatch.setattr(client, "_query_objects", lambda names: copy.deepcopy({**live, "print_stats": {"state": "standby"}}))
+
+    def post(path, payload):
+        posted.append((path, payload))
+        if path == "printer/gcode/script":
+            live["mmu"]["ttg_map"] = [2, 1, 0, 3]
+            live["mmu"]["gate_status"][2] = 0
+
+    monkeypatch.setattr(client, "_post", post)
+    assert client.start_print("queued.gcode", ams_mapping=[2, -1, 0]) is False
+    assert client.last_error == "The ACE slot map or gate occupancy changed before print start."
+    assert len(posted) == 1
+
+
+def test_ace_map_unsupported_topology_stops_start(monkeypatch):
+    client, _ = _client(monkeypatch)
+    live = copy.deepcopy(ACE_STATUS)
+    live["mmu_machine"]["num_units"] = 2
+    posted = []
+    monkeypatch.setattr(client, "_query_objects", lambda names: {**copy.deepcopy(live), "print_stats": {"state": "standby"}})
+    monkeypatch.setattr(client, "_post", lambda *args: posted.append(args))
+    assert client.start_print("known-good.gcode", ams_mapping=[2, -1, 0]) is False
+    assert "single connected Rinkhals ACE" in client.last_error
     assert posted == []
+
+
+def test_ace_mapping_is_not_ignored_when_status_disappears(monkeypatch):
+    client, _ = _client(monkeypatch)
+    client.state.raw_data.pop("ams")
+    posted = []
+    monkeypatch.setattr(client, "_post", lambda *args: posted.append(args))
+    assert client.start_print("queued.gcode", ams_mapping=[2, -1, 0]) is False
+    assert "connected Rinkhals ACE" in client.last_error
+    assert posted == []
+
+
+def test_ace_map_rejects_error_print_state_before_and_after_write(monkeypatch):
+    client, _ = _client(monkeypatch)
+    live = copy.deepcopy(ACE_STATUS)
+    posted = []
+    printer_state = {"state": "error"}
+    monkeypatch.setattr(
+        client,
+        "_query_objects",
+        lambda names: copy.deepcopy({**live, "print_stats": printer_state}),
+    )
+
+    def post(path, payload):
+        posted.append((path, payload))
+        if path == "printer/gcode/script":
+            live["mmu"]["ttg_map"] = [2, 1, 0, 3]
+            printer_state["state"] = "error"
+
+    monkeypatch.setattr(client, "_post", post)
+    assert client.start_print("queued.gcode", ams_mapping=[2, -1, 0]) is False
+    assert posted == []
+
+    printer_state["state"] = "standby"
+    assert client.start_print("queued.gcode", ams_mapping=[2, -1, 0]) is False
+    assert len(posted) == 1
+    assert posted[0][0] == "printer/gcode/script"
+
+
+def test_ace_map_rejects_topology_changed_during_readback(monkeypatch):
+    client, _ = _client(monkeypatch)
+    live = copy.deepcopy(ACE_STATUS)
+    posted = []
+    monkeypatch.setattr(client, "_query_objects", lambda names: {**copy.deepcopy(live), "print_stats": {"state": "standby"}})
+
+    def post(path, payload):
+        posted.append((path, payload))
+        live["mmu"]["ttg_map"] = [2, 1, 0, 3]
+        live["mmu_machine"]["num_units"] = 2
+
+    monkeypatch.setattr(client, "_post", post)
+    assert client.start_print("queued.gcode", ams_mapping=[2, -1, 0]) is False
+    assert len(posted) == 1
 
 
 def test_ace_print_without_slot_selection_keeps_existing_start_path(monkeypatch):

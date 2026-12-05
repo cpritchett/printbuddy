@@ -1192,6 +1192,27 @@ class TestPrintFileUploadValidation:
 
     @pytest.mark.asyncio
     @pytest.mark.integration
+    async def test_raw_gcode_tools_reach_the_print_dialog(self, async_client: AsyncClient, db_session):
+        gcode = (
+            b"T0\nG1 X1\nT2\n"
+            b"; filament_type = PLA;PETG;PLA\n"
+            b"; filament_colour = #FF0000;#00FF00;#0000FF\n"
+        )
+        upload = await async_client.post(
+            "/api/v1/library/files",
+            files={"file": ("two-colour.gcode", gcode, "application/octet-stream")},
+        )
+        assert upload.status_code == 200
+        file_id = upload.json()["id"]
+        response = await async_client.get(f"/api/v1/library/files/{file_id}/filament-requirements")
+        assert response.status_code == 200
+        assert [(f["slot_id"], f["type"], f["color"]) for f in response.json()["filaments"]] == [
+            (1, "PLA", "#FF0000"),
+            (3, "PLA", "#0000FF"),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
     async def test_library_allows_raw_gcode_when_target_printer_is_non_bambu(
         self, async_client: AsyncClient, db_session, printer_factory
     ):

@@ -671,6 +671,44 @@ def extract_gcode_file_metadata(file_path: Path) -> dict[str, str]:
         return {}
 
 
+def extract_gcode_tool_requirements(file_path: Path) -> list[dict]:
+    """Find slicer tools and material labels for a raw G-code print dialog."""
+    tools: set[int] = set()
+    material_types: list[str] = []
+    colors: list[str] = []
+    details = re.compile(r"^;\s*filament_(type|colour|color)\s*=\s*(.+)$", re.IGNORECASE)
+    tool_command = re.compile(r"^T(0|[1-9][0-9]?)(?:\s*(?:;.*)?)?$", re.IGNORECASE)
+    try:
+        if file_path.stat().st_size > 256 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="G-code is too large for tool inspection")
+        with file_path.open("r", encoding="utf-8", errors="ignore") as source:
+            while line := source.readline(8192):
+                if len(line) == 8192 and not line.endswith("\n"):
+                    while chunk := source.readline(8192):
+                        if chunk.endswith("\n"):
+                            break
+                    continue
+                stripped = line.strip()
+                tool = tool_command.fullmatch(stripped)
+                if tool:
+                    tools.add(int(tool.group(1)))
+                detail = details.match(stripped)
+                if detail:
+                    values = [part.strip().strip('"')[:60] for part in detail.group(2).split(";")]
+                    if detail.group(1).lower() == "type":
+                        material_types = values[:100]
+                    else:
+                        colors = values[:100]
+    except OSError:
+        return []
+    return [
+        {"slot_id": tool + 1, "type": material_types[tool] if tool < len(material_types) else "Unknown",
+         "color": colors[tool] if tool < len(colors) else "", "used_grams": 0,
+         "used_meters": 0, "tray_info_idx": ""}
+        for tool in sorted(tools)
+    ]
+
+
 def extract_gcode_thumbnail(file_path: Path) -> bytes | None:
     """Extract embedded thumbnail from gcode file.
 
@@ -2812,8 +2850,8 @@ async def get_library_file_filament_requirements(
 ):
     """Get filament requirements from a library file.
 
-    Parses the 3MF file to extract filament slot IDs, types, colors, and usage.
-    This enables AMS slot assignment when printing from the file manager.
+    Parses 3MF metadata or raw G-code tool commands for slot choices.
+    This enables material slot assignment when printing from the file manager.
 
     Args:
         file_id: The library file ID
@@ -2839,7 +2877,9 @@ async def get_library_file_filament_requirements(
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found on disk")
 
-    # Only 3MF files have parseable filament info
+    if lib_file.filename.lower().endswith(".gcode"):
+        return {"file_id": file_id, "filename": lib_file.filename, "plate_id": plate_id,
+                "filaments": extract_gcode_tool_requirements(file_path)}
     if not lib_file.filename.lower().endswith(".3mf"):
         return {"file_id": file_id, "filename": lib_file.filename, "plate_id": plate_id, "filaments": []}
 

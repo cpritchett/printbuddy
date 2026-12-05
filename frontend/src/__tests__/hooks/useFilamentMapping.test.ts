@@ -21,12 +21,16 @@ function createPrinterStatus(ams: PrinterStatus['ams'], vt_tray: PrinterStatus['
 }
 
 describe('buildLoadedFilaments', () => {
-  it('excludes read-only Rinkhals ACE slots from print-start mapping', () => {
+  it('offers occupied Rinkhals ACE slots for print-start mapping', () => {
     const status = createPrinterStatus([
       {
         id: 0,
+        name: 'ACE 1',
         module_type: 'rinkhals_ace',
-        tray: [{ id: 0, tray_type: 'PETG', tray_color: 'FFFFFFFF', state: 10 }],
+        tray: [
+          { id: 0, tray_type: 'PETG', tray_color: 'FFFFFFFF', state: 10 },
+          { id: 1, tray_type: '', tray_color: null, state: 9 },
+        ],
       },
       {
         id: 1,
@@ -36,6 +40,7 @@ describe('buildLoadedFilaments', () => {
     ]);
 
     expect(buildLoadedFilaments(status)).toMatchObject([
+      { type: 'PETG', amsId: 0, trayId: 0, label: 'ACE 1 · Slot 1' },
       { type: 'PLA', amsId: 1, trayId: 0 },
     ]);
   });

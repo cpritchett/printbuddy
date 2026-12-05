@@ -2410,8 +2410,11 @@ class PrintScheduler:
                 pass  # Best-effort — don't fail the error handler
 
             # Print command failed - revert status
+            client = printer_manager.get_client(item.printer_id)
+            provider_error = getattr(client, "last_error", None) if client is not None else None
+            failure_reason = provider_error if isinstance(provider_error, str) and provider_error else "Failed to send print command to printer"
             item.status = "failed"
-            item.error_message = "Failed to send print command to printer"
+            item.error_message = failure_reason
             item.completed_at = datetime.now(timezone.utc)
             item.dispatching_at = None
             await db.commit()
@@ -2427,7 +2430,7 @@ class PrintScheduler:
                 job_name=filename.replace(".gcode.3mf", "").replace(".3mf", ""),
                 printer_id=printer.id,
                 printer_name=printer.name,
-                reason="Failed to send print command to printer - check printer connection and status",
+                reason=failure_reason,
                 db=db,
             )
 
